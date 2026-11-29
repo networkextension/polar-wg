@@ -5,6 +5,8 @@ export type ErrorResponse = {
   message?: string;
 };
 
+export type WGRouteExit = { site_id: number; device_id: number; cidrs: string[]; enabled: boolean; mtu?: number };
+
 export type WGHub = {
   id: number;
   slug: string;
@@ -19,6 +21,7 @@ export type WGHub = {
   // P2 egress: operator-declared CIDRs this hub gateways to
   // (e.g. "192.168.10.0/24", "0.0.0.0/0"). Per-device opt-in.
   advertised_routes?: string[];
+  route_exits?: WGRouteExit[] | null;
   created_at: string;
   updated_at: string;
 };
@@ -73,6 +76,7 @@ export type WGDevice = {
   token_expires_at?: string;
   // P2 egress opt-in: hub whose advertised_routes this device uses.
   egress_hub_id?: number | null;
+  accept_routes?: boolean | null;
   created_at: string;
   last_seen_at?: string;
   removed_at?: string;

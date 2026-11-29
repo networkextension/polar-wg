@@ -165,3 +165,7 @@ export async function deleteWGBundle(id: number) {
     method: "DELETE",
   });
 }
+
+export async function updateWGDeviceAcceptRoutes(id: number, accept: boolean) {
+ return requestJson<{device?: WGDevice; error?: string}>(`/api/admin/wg-devices/${id}`, {method:"PUT", body:{accept_routes:accept}});
+}

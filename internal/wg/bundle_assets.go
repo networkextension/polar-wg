@@ -61,6 +61,8 @@ func (p *Plugin) ensureBundleOSArchColumns() error {
 // opt-in). Idempotent. See doc/wg-multi-hub-routing.md 出口 section.
 func (p *Plugin) ensureEgressColumns() error {
 	stmts := []string{
+		`ALTER TABLE wg_hubs ADD COLUMN IF NOT EXISTS route_exits_json JSONB`,
+		`ALTER TABLE wg_devices ADD COLUMN IF NOT EXISTS accept_routes BOOLEAN`,
 		`ALTER TABLE wg_hubs ADD COLUMN IF NOT EXISTS advertised_routes_json JSONB`,
 		`ALTER TABLE wg_devices ADD COLUMN IF NOT EXISTS egress_hub_id BIGINT REFERENCES wg_hubs(id) ON DELETE SET NULL`,
 		// DNS/HTTP-proxy push (doc/wg-dns-proxy-push-design.md): operator policy
