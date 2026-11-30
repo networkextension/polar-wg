@@ -17,8 +17,10 @@ package wg
 // Admin /api/admin/wg-* — AuthMiddleware + AdminMiddleware.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"net"
 	"net/http"
@@ -67,12 +69,13 @@ type wgRegisterRequest struct {
 }
 
 type wgPeerResponse struct {
-	Pubkey       string   `json:"pubkey"`
-	WGIP         string   `json:"wg_ip,omitempty"`
-	Endpoint     string   `json:"endpoint"`
-	SiteSlug     string   `json:"site_id,omitempty"`
-	Hostname     string   `json:"hostname,omitempty"`
-	AllowedExtra []string `json:"allowed_extra,omitempty"`
+	Pubkey           string   `json:"pubkey"`
+	WGIP             string   `json:"wg_ip,omitempty"`
+	Endpoint         string   `json:"endpoint"`
+	SiteSlug         string   `json:"site_id,omitempty"`
+	Hostname         string   `json:"hostname,omitempty"`
+	AllowedExtra     []string `json:"allowed_extra,omitempty"`
+	AllowRelatedICMP bool     `json:"allow_related_icmp,omitempty"`
 }
 
 type wgHubResponse struct {
@@ -83,16 +86,17 @@ type wgHubResponse struct {
 }
 
 type wgRegisterResponse struct {
-	DeviceID     string           `json:"device_id"`
-	DeviceIP     string           `json:"device_ip"`
-	SiteSlug     string           `json:"site_id"`
-	HubSlug      string           `json:"hub_slug"`
-	Role         string           `json:"role"` // "hub" | "device"
-	MeshCIDR     string           `json:"mesh_cidr"`
-	Hub          wgHubResponse    `json:"hub"`
-	Peers        []wgPeerResponse `json:"peers"`
-	KeepaliveSec int              `json:"keepalive_sec"`
-	RefreshSec   int              `json:"refresh_sec"`
+	RouteSettings []WGRouteSetting `json:"route_settings"`
+	DeviceID      string           `json:"device_id"`
+	DeviceIP      string           `json:"device_ip"`
+	SiteSlug      string           `json:"site_id"`
+	HubSlug       string           `json:"hub_slug"`
+	Role          string           `json:"role"` // "hub" | "device"
+	MeshCIDR      string           `json:"mesh_cidr"`
+	Hub           wgHubResponse    `json:"hub"`
+	Peers         []wgPeerResponse `json:"peers"`
+	KeepaliveSec  int              `json:"keepalive_sec"`
+	RefreshSec    int              `json:"refresh_sec"`
 	// Policy — DNS/proxy settings the device applies to its tunnel network
 	// settings (mobile). Per-hub. See doc/wg-dns-proxy-push-design.md.
 	Policy       *WGPolicy  `json:"policy,omitempty"`
@@ -226,6 +230,7 @@ func (p *Plugin) buildPeerListResponse(dev *WGDevice, hub *WGHub) (*wgRegisterRe
 	if hub == nil {
 		return nil, fmt.Errorf("nil hub")
 	}
+	isHubSelf := hub.BoundDeviceID != nil && *hub.BoundDeviceID == dev.ID
 	lanPeers, err := p.listWGDevicesInSite(dev.SiteID, dev.ID)
 	if err != nil {
 		return nil, fmt.Errorf("lan peers: %w", err)
@@ -233,9 +238,15 @@ func (p *Plugin) buildPeerListResponse(dev *WGDevice, hub *WGHub) (*wgRegisterRe
 	if dev.Isolated {
 		lanPeers = nil // hub-only
 	}
+	if hub.BoundDeviceID != nil && *hub.BoundDeviceID == dev.ID {
+		lanPeers, err = p.listWGDevicesInHub(hub.ID, dev.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	peerOut := make([]wgPeerResponse, 0, len(lanPeers)+1)
 	for _, p := range lanPeers {
-		if p.Isolated {
+		if p.Isolated && !isHubSelf {
 			continue // it can't be reached directly either
 		}
 		endpoint := ""
@@ -245,14 +256,18 @@ func (p *Plugin) buildPeerListResponse(dev *WGDevice, hub *WGHub) (*wgRegisterRe
 				endpoint = fmt.Sprintf("%s:%d", ip, p.WGListenPort)
 			}
 		}
+		if isHubSelf {
+			endpoint = ""
+		}
 		peerOut = append(peerOut, wgPeerResponse{
-			Pubkey:   p.Pubkey,
-			WGIP:     p.DeviceIP,
-			Endpoint: endpoint,
-			Hostname: p.Hostname,
+			AllowedExtra:     hubPeerExitCIDRs(dev, hub, p.ID),
+			AllowRelatedICMP: len(hubPeerExitCIDRs(dev, hub, p.ID)) > 0,
+			Pubkey:           p.Pubkey,
+			WGIP:             p.DeviceIP,
+			Endpoint:         endpoint,
+			Hostname:         p.Hostname,
 		})
 	}
-	isHubSelf := hub.BoundDeviceID != nil && *hub.BoundDeviceID == dev.ID
 	allHubs, err := p.listWGHubs()
 	if err != nil {
 		return nil, fmt.Errorf("list hubs: %w", err)
@@ -282,13 +297,14 @@ func (p *Plugin) buildPeerListResponse(dev *WGDevice, hub *WGHub) (*wgRegisterRe
 		allowedExtra = append(allowedExtra, crossHubAllowedExtra(allHubs, hub.ID, hub.MeshCIDR, linkedHubIDs, skipHubIDs)...)
 		// P2 egress opt-in: the egress hub's advertised routes ride the
 		// own-hub peer too (cross-hub traffic transits the fabric).
-		allowedExtra = append(allowedExtra, egressAllowedExtra(dev.EgressHubID, hub, allHubs)...)
+		allowedExtra = append(allowedExtra, devicePublishedRoutes(dev, hub, allHubs)...)
 		peerOut = append(peerOut, wgPeerResponse{
-			Pubkey:       hub.Pubkey,
-			WGIP:         hub.WGIP,
-			Endpoint:     p.hubEndpointFor(hub, dev),
-			SiteSlug:     "hub",
-			AllowedExtra: allowedExtra,
+			Pubkey:           hub.Pubkey,
+			WGIP:             hub.WGIP,
+			Endpoint:         p.hubEndpointFor(hub, dev),
+			SiteSlug:         "hub",
+			AllowedExtra:     allowedExtra,
+			AllowRelatedICMP: dev.AcceptRoutes != nil && *dev.AcceptRoutes && len(devicePublishedRoutes(dev, hub, allHubs)) > 0,
 		})
 	} else if isHubSelf {
 		// Hub itself: every OTHER configured hub becomes a direct peer
@@ -310,11 +326,12 @@ func (p *Plugin) buildPeerListResponse(dev *WGDevice, hub *WGHub) (*wgRegisterRe
 		}
 	}
 	return &wgRegisterResponse{
-		DeviceID: dev.DeviceID,
-		DeviceIP: dev.DeviceIP,
-		SiteSlug: dev.SiteSlug,
-		HubSlug:  hub.Slug,
-		MeshCIDR: hub.MeshCIDR,
+		RouteSettings: deviceRouteSettings(dev, hub),
+		DeviceID:      dev.DeviceID,
+		DeviceIP:      dev.DeviceIP,
+		SiteSlug:      dev.SiteSlug,
+		HubSlug:       hub.Slug,
+		MeshCIDR:      hub.MeshCIDR,
 		Hub: wgHubResponse{
 			Slug:     hub.Slug,
 			Pubkey:   hub.Pubkey,
@@ -582,8 +599,9 @@ type wgHubPeerEntry struct {
 	Hostname string `json:"hostname,omitempty"`
 	// Set only for OTHER-hub peers (the hub-to-hub fabric); empty for the
 	// hub's own spokes (which dial in and have no fixed public endpoint).
-	Endpoint     string   `json:"endpoint,omitempty"`      // other-hub public endpoint
-	AllowedExtra []string `json:"allowed_extra,omitempty"` // other-hub /24
+	Endpoint         string   `json:"endpoint,omitempty"`      // other-hub public endpoint
+	AllowedExtra     []string `json:"allowed_extra,omitempty"` // other-hub /24
+	AllowRelatedICMP bool     `json:"allow_related_icmp,omitempty"`
 }
 
 type wgHubPeersResponse struct {
@@ -616,9 +634,11 @@ func (p *Plugin) handleWGHubPeers(c *gin.Context) {
 	var revTS time.Time
 	for _, d := range devices {
 		peers = append(peers, wgHubPeerEntry{
-			Pubkey:   d.Pubkey,
-			WGIP:     d.DeviceIP + "/32",
-			Hostname: d.Hostname,
+			AllowedExtra:     exitOwnedCIDRs(hub, d.ID),
+			AllowRelatedICMP: len(exitOwnedCIDRs(hub, d.ID)) > 0,
+			Pubkey:           d.Pubkey,
+			WGIP:             d.DeviceIP + "/32",
+			Hostname:         d.Hostname,
 		})
 		if d.CreatedAt.After(revTS) {
 			revTS = d.CreatedAt
@@ -652,7 +672,9 @@ func (p *Plugin) handleWGHubPeers(c *gin.Context) {
 	}
 	// Fabric endpoints ride in rev: a peer hub's LAN IP can change without
 	// wg_hubs.updated_at moving, and the client only re-renders on rev change.
-	rev := strconv.FormatInt(revTS.UnixNano(), 10) + "-" + strconv.Itoa(len(peers)) +
+	routeHash := fnv.New64a()
+	_, _ = routeHash.Write([]byte(routeExitsRevision(hub)))
+	rev := strconv.FormatUint(routeHash.Sum64(), 16) + "-" + strconv.FormatInt(revTS.UnixNano(), 10) + "-" + strconv.Itoa(len(peers)) +
 		"-" + strconv.FormatUint(uint64(fabricEndpointsFingerprint(fabric)), 16)
 	c.JSON(http.StatusOK, wgHubPeersResponse{
 		Peers:      peers,
@@ -852,14 +874,15 @@ func (p *Plugin) handleAdminWGHubUpdate(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Label        string `json:"label"`
-		Endpoint     string `json:"endpoint"`
-		WGIP         string `json:"wg_ip"`
-		MeshCIDR     string `json:"mesh_cidr"`
-		KeepaliveSec int    `json:"keepalive_sec"`
-		RefreshSec   int    `json:"refresh_sec"`
+		Label        *string `json:"label"`
+		Endpoint     *string `json:"endpoint"`
+		WGIP         string  `json:"wg_ip"`
+		MeshCIDR     string  `json:"mesh_cidr"`
+		KeepaliveSec int     `json:"keepalive_sec"`
+		RefreshSec   int     `json:"refresh_sec"`
 		// P2 egress: nil = leave unchanged; [] = clear; non-empty = replace.
-		AdvertisedRoutes *[]string `json:"advertised_routes"`
+		AdvertisedRoutes *[]string      `json:"advertised_routes"`
+		RouteExits       *[]WGRouteExit `json:"route_exits"`
 		// DNS/proxy push: nil = leave unchanged; object = replace.
 		Policy *WGPolicy `json:"policy"`
 	}
@@ -872,8 +895,12 @@ func (p *Plugin) handleAdminWGHubUpdate(c *gin.Context) {
 		serverError(c, err)
 		return
 	}
-	existing.Label = req.Label
-	existing.Endpoint = req.Endpoint
+	if req.Label != nil {
+		existing.Label = *req.Label
+	}
+	if req.Endpoint != nil {
+		existing.Endpoint = *req.Endpoint
+	}
 	if req.WGIP != "" {
 		existing.WGIP = req.WGIP
 	}
@@ -891,6 +918,14 @@ func (p *Plugin) handleAdminWGHubUpdate(c *gin.Context) {
 	}
 	if req.RefreshSec > 0 {
 		existing.RefreshSec = req.RefreshSec
+	}
+	if req.RouteExits != nil {
+		normalized, err := p.validateRouteExits(existing, *req.RouteExits, allHubs)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		existing.RouteExits = normalized
 	}
 	if req.AdvertisedRoutes != nil {
 		if err := validateAdvertisedRoutes(*req.AdvertisedRoutes, allHubs); err != nil {
@@ -1113,14 +1148,29 @@ func (p *Plugin) handleAdminWGDeviceUpdate(c *gin.Context) {
 		return
 	}
 	var req struct {
-		EgressHubID *int64 `json:"egress_hub_id"`
+		EgressHubID  json.RawMessage `json:"egress_hub_id"`
+		AcceptRoutes *bool           `json:"accept_routes"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_input"})
 		return
 	}
-	if req.EgressHubID != nil {
-		eh, err := p.getWGHubByID(*req.EgressHubID)
+	if req.AcceptRoutes != nil {
+		if err := p.updateDeviceAcceptRoutes(id, *req.AcceptRoutes); err != nil {
+			serverError(c, err)
+			return
+		}
+		dev, _ = p.getWGDeviceByID(id)
+		c.JSON(http.StatusOK, gin.H{"device": dev})
+		return
+	}
+	var egressHubID *int64
+	if len(req.EgressHubID) == 0 || json.Unmarshal(req.EgressHubID, &egressHubID) != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "provide accept_routes or egress_hub_id"})
+		return
+	}
+	if egressHubID != nil {
+		eh, err := p.getWGHubByID(*egressHubID)
 		if err != nil {
 			serverError(c, err)
 			return
@@ -1138,7 +1188,7 @@ func (p *Plugin) handleAdminWGDeviceUpdate(c *gin.Context) {
 			return
 		}
 	}
-	if err := p.updateWGDeviceEgressHub(id, req.EgressHubID); err != nil {
+	if err := p.updateWGDeviceEgressHub(id, egressHubID); err != nil {
 		serverError(c, err)
 		return
 	}

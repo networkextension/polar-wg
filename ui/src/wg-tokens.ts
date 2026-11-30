@@ -23,7 +23,8 @@ import {
   resetWGHubBind,
   revokeWGToken,
   setWGBundleLatest,
-  updateWGDeviceEgress,
+  updateWGDeviceAcceptRoutes,
+  listWGSites,
   updateWGHub,
   uploadWGBundle,
 } from "./api/wg.js";
@@ -575,9 +576,47 @@ function hubStatus(h: WGHub): string {
   return "未配置";
 }
 
+async function editHubRouteExits(hub: WGHub): Promise<void> {
+  const [{data: siteData}, {data: deviceData}] = await Promise.all([listWGSites(),listWGDevices(false)]);
+  if (siteData.error || deviceData.error) { window.alert(siteData.error || deviceData.error); return; }
+  const sites = (siteData.sites ?? []).filter(s => s.hub_id === hub.id);
+  const devices = (deviceData.devices ?? []).filter(d => d.hub_id === hub.id && !d.removed_at);
+  const dialog = document.createElement("dialog"); dialog.style.cssText = "width:min(960px,94vw);max-height:85vh;overflow:auto;padding:24px;border-radius:12px;background:var(--surface,#fff);color:var(--text,#111)";
+  const title = document.createElement("h2"); title.textContent = `${hub.label || hub.slug} · 出口路由`;
+  const note = document.createElement("p"); note.textContent = "按站点选择实际出口设备，为每组填写多个 CIDR。确认发布后，开启接受的设备会自动更新；出口需已具备转发和回程。出口设备自身不会将该组路由指回 hub。";
+  note.textContent += ` 当前 ${devices.filter(d => d.accept_routes === true).length} 台设备开启了新路由接受。`;
+  const rows = document.createElement("div");
+  const readRows: Array<() => NonNullable<WGHub["route_exits"]>[number] | null> = [];
+  function addRow(value?: NonNullable<WGHub["route_exits"]>[number]) {
+    const row = document.createElement("div"); row.style.cssText="display:grid;grid-template-columns:1fr 1.4fr 2fr 90px auto;gap:10px;margin:14px 0;align-items:start";
+    const site = document.createElement("select"); site.className="lp-input"; site.setAttribute("aria-label","出口站点");
+    for (const s of sites) {const o = document.createElement("option");o.value=String(s.id);o.textContent=s.label || s.slug;site.append(o);}
+    if (value) site.value=String(value.site_id);
+    const device=document.createElement("select");device.className="lp-input";device.setAttribute("aria-label","出口设备");
+    function fillDevices() {device.replaceChildren();for (const d of devices.filter(d=>d.site_id===Number(site.value))) {const o=document.createElement("option");o.value=String(d.id);o.textContent=`${d.hostname || d.device_ip} (${d.device_ip})`;device.append(o);}}
+    fillDevices();if(value)device.value=String(value.device_id);site.addEventListener("change",fillDevices);
+    const cidrs=document.createElement("textarea");cidrs.className="lp-input";cidrs.setAttribute("aria-label","目的 CIDR，每行一个");cidrs.placeholder="8.8.8.8/32\n192.168.20.0/24";cidrs.rows=3;cidrs.value=value?.cidrs.join("\n") ?? "";
+    const options=document.createElement("div");const enabled=document.createElement("input");enabled.type="checkbox";enabled.checked=value?.enabled ?? true;const label=document.createElement("label");label.append(enabled," 发布");
+    const mtu=document.createElement("input");mtu.className="lp-input";mtu.type="number";mtu.placeholder="MTU";mtu.setAttribute("aria-label","目的路由 MTU，留空为默认");mtu.min="576";mtu.max="9000";mtu.style.width="80px";mtu.value=value?.mtu ? String(value.mtu) : "";options.append(label,mtu);
+    const remove=document.createElement("button");remove.textContent="移除";let removed=false;remove.onclick=()=>{removed=true;row.remove();};
+    row.append(site,device,cidrs,options,remove);rows.append(row);
+    readRows.push(()=>removed?null:{site_id:Number(site.value),device_id:Number(device.value),cidrs:cidrs.value.split(/[\s,]+/).filter(Boolean),enabled:enabled.checked,mtu:mtu.value?Number(mtu.value):0});
+  }
+  const initial=hub.route_exits ?? (hub.advertised_routes?.length && hub.bound_device_id ? [{site_id:devices.find(d=>d.id===hub.bound_device_id)?.site_id ?? 0,device_id:hub.bound_device_id,cidrs:hub.advertised_routes,enabled:true}] : []);
+  initial.forEach(addRow);
+  const add=document.createElement("button");add.textContent="添加出口";add.onclick=()=>addRow();
+  const save=document.createElement("button");save.textContent="确认发布";save.className="btn-primary";
+  const cancel=document.createElement("button");cancel.textContent="取消";cancel.onclick=()=>dialog.close();
+  const error=document.createElement("p");error.setAttribute("role","alert");
+  save.onclick=async()=>{save.disabled=true;error.textContent="";try {const route_exits=readRows.map(read=>read()).filter((v):v is NonNullable<typeof v>=>v!==null);
+    const {data}=await updateWGHub(hub.id,{label:hub.label,endpoint:hub.endpoint,route_exits});if(data.error)throw new Error(data.error);dialog.close();await refreshHubs();
+  }catch(e){error.textContent=String(e);}finally{save.disabled=false;}};
+  dialog.append(title,note,rows,add,error,cancel,save);dialog.addEventListener("close",()=>dialog.remove());document.body.append(dialog);dialog.showModal();
+}
+
 function renderHubRow(h: WGHub): HTMLTableRowElement {
   const tr = document.createElement("tr");
-  const routes = h.advertised_routes ?? [];
+  const routes = h.route_exits?.filter(e => e.enabled).flatMap(e => e.cidrs) ?? h.advertised_routes ?? [];
   const routesCell = routes.length
     ? routes.map((r) => `<code>${r}</code>`).join(", ")
     : "—";
@@ -602,34 +641,9 @@ function renderHubRow(h: WGHub): HTMLTableRowElement {
   egressBtn.type = "button";
   egressBtn.className = "btn-inline btn-secondary";
   egressBtn.textContent = "出口";
-  egressBtn.title = "声明这个 hub 能网关到的外部 CIDR（如机房内网）；0.0.0.0/0 = 全隧道。设备侧在 Devices 标签 per-device 选用。";
+  egressBtn.title = "按站点和设备配置 IPv4 出口 CIDR；设备可开启接受下发路由。";
   egressBtn.style.marginRight = "4px";
-  egressBtn.addEventListener("click", async () => {
-    const input = window.prompt(
-      "出口路由（逗号分隔 CIDR；0.0.0.0/0 = 全隧道出口；留空 = 清除）：",
-      routes.join(", "),
-    );
-    if (input === null) return;
-    const next = input
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    try {
-      // Backend overwrites label/endpoint unconditionally — echo them.
-      const { data } = await updateWGHub(h.id, {
-        label: h.label,
-        endpoint: h.endpoint,
-        advertised_routes: next,
-      });
-      if (data.error) {
-        window.alert(data.error);
-        return;
-      }
-      await refreshHubs();
-    } catch (err) {
-      window.alert((err as Error).message);
-    }
-  });
+  egressBtn.addEventListener("click", () => void editHubRouteExits(h));
   cellActions.appendChild(egressBtn);
   if (h.bound_device_id) {
     const resetBtn = document.createElement("button");
@@ -1150,60 +1164,23 @@ function renderDeviceName(dev: WGDevice, hostname: string): string {
 // cross-hub options route subnets only (0.0.0.0/0 stripped server-side).
 function renderDeviceEgressCell(dev: WGDevice): HTMLTableCellElement {
   const td = document.createElement("td");
-  if (dev.removed_at) {
-    td.textContent = "—";
-    return td;
-  }
-  const candidates = hubsCache.filter((h) => (h.advertised_routes ?? []).length > 0);
-  if (candidates.length === 0 && !dev.egress_hub_id) {
-    td.textContent = "—";
-    td.title = "没有 hub 声明出口路由（在 Hubs 标签点「出口」配置）";
-    return td;
-  }
-  const sel = document.createElement("select");
-  sel.className = "btn-inline";
-  const offOpt = document.createElement("option");
-  offOpt.value = "";
-  offOpt.textContent = "关闭";
-  sel.appendChild(offOpt);
-  for (const h of candidates) {
-    const opt = document.createElement("option");
-    opt.value = String(h.id);
-    const kind = h.id === dev.hub_id ? "本hub" : "跨hub仅子网";
-    opt.textContent = `${h.slug}（${kind}）`;
-    opt.title = (h.advertised_routes ?? []).join(", ");
-    sel.appendChild(opt);
-  }
-  // Current selection may point at a hub that since cleared its routes —
-  // keep it visible so the operator can see + turn it off.
-  if (dev.egress_hub_id && !candidates.some((h) => h.id === dev.egress_hub_id)) {
-    const opt = document.createElement("option");
-    opt.value = String(dev.egress_hub_id);
-    opt.textContent = `#${dev.egress_hub_id}（已无出口路由）`;
-    sel.appendChild(opt);
-  }
-  sel.value = dev.egress_hub_id ? String(dev.egress_hub_id) : "";
-  const prevValue = sel.value;
-  sel.addEventListener("change", async () => {
-    const next = sel.value ? Number(sel.value) : null;
-    const label = next ? sel.options[sel.selectedIndex].textContent : "关闭（不走出口）";
-    if (!window.confirm(`把设备 "${dev.hostname || dev.id}" 的出口路由改为「${label}」？此操作会立即改变该设备的流量走向。`)) {
-      sel.value = prevValue; // revert the dropdown, no API call
-      return;
-    }
-    try {
-      const { data } = await updateWGDeviceEgress(dev.id, next);
-      if (data.error) {
-        window.alert(data.error);
-        await refreshDevices();
-        return;
-      }
-    } catch (err) {
-      window.alert(`设置出口失败：${(err as Error).message}`);
+  if (dev.removed_at) { td.textContent = "—"; return td; }
+  const label = document.createElement("label");
+  const input = document.createElement("input"); input.type = "checkbox";
+  input.checked = dev.accept_routes ?? Boolean(dev.egress_hub_id);
+  if (dev.accept_routes == null && dev.egress_hub_id) {const legacy=document.createElement("small");legacy.textContent="旧出口配置保留；关闭后重新开启将切换到新策略";td.append(legacy);}
+  label.append(input, " 接受下发路由"); td.append(label);
+  const hub = hubsCache.find(h => h.id === dev.hub_id);
+  const routes = hub?.route_exits?.filter(e => e.enabled && e.device_id !== dev.id).flatMap(e => e.cidrs) ?? hub?.advertised_routes ?? [];
+  td.title = routes.length ? routes.join(", ") : "当前 hub 没有发布出口路由";
+  input.addEventListener("change", async () => {
+    const accept = input.checked; input.disabled = true;
+    try { const {data} = await updateWGDeviceAcceptRoutes(dev.id, accept);
+      if (data.error) throw new Error(data.error);
       await refreshDevices();
-    }
+    } catch (error) { input.checked = !accept; window.alert(String(error)); }
+    finally {input.disabled = false;}
   });
-  td.appendChild(sel);
   return td;
 }
 

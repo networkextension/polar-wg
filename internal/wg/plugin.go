@@ -133,7 +133,8 @@ func New(ctx context.Context, cfg Config) (*Plugin, error) {
 	}
 	// P2 egress: hub advertised routes + per-device egress opt-in.
 	if err := p.ensureEgressColumns(); err != nil {
-		log.Printf("wg: ensure egress columns: %v", err)
+		_ = db.Close()
+		return nil, fmt.Errorf("ensure route/egress columns: %w", err)
 	}
 	return p, nil
 }

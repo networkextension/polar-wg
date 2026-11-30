@@ -192,3 +192,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS wg_sites_hub_sindex_uq ON wg_sites(hub_id, s_i
 -- Latest authenticated native-hub heartbeat sample; survives wg-svc restarts.
 ALTER TABLE wg_devices ADD COLUMN IF NOT EXISTS last_status_json JSONB;
 ALTER TABLE wg_devices ADD COLUMN IF NOT EXISTS last_status_at TIMESTAMPTZ;
+
+-- Per-hub site/device route exits and per-device acceptance (legacy NULL is preserved).
+ALTER TABLE wg_hubs ADD COLUMN IF NOT EXISTS route_exits_json JSONB;
+ALTER TABLE wg_devices ADD COLUMN IF NOT EXISTS accept_routes BOOLEAN;
